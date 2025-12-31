@@ -25,11 +25,21 @@ Google スプレッドシートや CSV から取得した行データをもと�
   - `--table`: 1列目をテーブル名とする特殊モード。該当テーブルのヘッダーと行だけを読み込みます。
   - `--out`: 生成画像の出力ディレクトリ（無指定時は `./out`）。
   - `--format`: 既定の出力形式（`png` / `jpg`、個別の出力ファイル名で拡張子が指定されていればそちらが優先）。
-  - `--filename-format`: `image_{title}.jpg` のように列値でファイル名を組み立て（プレースホルダ不足時は `filename` 列または自動名）。
+  - `--field-<name>`: 任意のフィールド名にテンプレート文字列を割り当て、列値を組み合わせて新しい値を作成（後述）。
   - `--jpg-quality`: JPG 出力時の品質 (0-12)。
   - `--scale-percent`: 書き出し前に PSD を縮小／拡大（100 で変更なし）。
   - `--tmp-json`: Photoshop に渡す中間 JSON の保存先（未指定時はシステムの一時ディレクトリ内に `psd_batch_render.json` を生成）。
   - `--photoshop-app`: 呼び出す Photoshop アプリ名（例: `Adobe Photoshop 2025`）。
+
+### フィールドテンプレート（`--field-<name>`）
+- 任意のフィールド名に対し、`--field-title "{title_jp} {subtitle}"` のように Python の `str.format` 形式で値を指定できます。テンプレートで参照できるのは元データの列名（英数字とアンダースコア推奨）と、予約フィールド `__row_index`（1始まり）、`__default_ext`（例: `png`）、`__raw_filename`（元の `filename` 列値）です。
+- 同じフィールド名を複数回指定した場合は後から指定した値が優先されます。
+- 例: 行番号とタイトルでファイル名を生成する場合
+  ```sh
+  python psd_batch_render.py template.psd --csv data.csv \
+    --field-filename "{__row_index:03d}_{title}.png"
+  ```
+  上記では既存の `filename` 列があっても新しいテンプレート結果で上書きされます。
 
 ## レイヤー命名とキーの対応
 - スプレッドシートの各列ヘッダー（例: `title`, `logo`, `bannerVariant`）がそのままデータのキーになります。

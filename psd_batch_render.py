@@ -1,10 +1,9 @@
-import argparse, csv, io, json, re, subprocess, tempfile
+import argparse, csv, io, json, re, subprocess, tempfile, sys
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import urlopen
 
 # ====== 設定 ======
-FILENAME_FORMAT      = None  # 例: "image_{title}.jpg"
 OUT_DIR              = "./out"
 FORMAT               = "png"   # "png" or "jpg"
 JPG_QUALITY          = 10      # 0-12 (jpg時のみ)
@@ -13,6 +12,36 @@ PHOTOSHOP_APP_NAME   = "Adobe Photoshop 2025"
 TMP_JSON             = str(Path(tempfile.gettempdir()) / "psd_batch_render.json")
 
 JSX_PATH             = "ps_dynamic_apply.jsx"
+
+
+class FormatProxy(str):
+    """str.format 用の値。整数フォーマット指定子を許容する簡易ラッパー。"""
+
+    def __new__(cls, value):
+        return super().__new__(cls, value)
+
+    def __format__(self, format_spec):
+        try:
+            return super().__format__(format_spec)
+        except ValueError as exc:
+            try:
+                int_value = int(str(self))
+            except ValueError:
+                raise exc
+            return format(int_value, format_spec)
+
+
+class SafeFormatDict(dict):
+    """str.format_map 用の辞書。存在しないキーは空文字を返しつつ警告する。"""
+
+    def __init__(self, data, warn_missing):
+        super().__init__(data)
+        self._warn_missing = warn_missing
+
+    def __missing__(self, key):
+        if self._warn_missing:
+            self._warn_missing(key)
+        return ""
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Batch render PSD variants from Google Sheets or CSV data")
@@ -28,9 +57,43 @@ def parse_args():
     parser.add_argument("--jpg-quality", dest="jpg_quality", type=int, default=JPG_QUALITY)
     parser.add_argument("--scale-percent", dest="scale_percent", type=float, default=SCALE_PERCENT)
     parser.add_argument("--tmp-json", dest="tmp_json", default=TMP_JSON)
-    parser.add_argument("--filename-format", dest="filename_format", default=FILENAME_FORMAT)
     parser.add_argument("--photoshop-app", dest="photoshop_app", default=PHOTOSHOP_APP_NAME)
-    return parser.parse_args()
+
+    known_args, unknown_args = parser.parse_known_args()
+
+    field_templates = []
+    idx = 0
+
+    while idx < len(unknown_args):
+        token = unknown_args[idx]
+        if token.startswith("--field-"):
+            remainder = token[len("--field-"):]
+            if not remainder:
+                parser.error("--field- 引数のフィールド名が空です")
+
+            if "=" in remainder:
+                field_name, value = remainder.split("=", 1)
+                if not field_name:
+                    parser.error(f"{token} のフィールド名が空です")
+                if not value:
+                    parser.error(f"{token} の値が空です")
+                field_templates.append((field_name, value))
+                idx += 1
+                continue
+
+            if idx + 1 >= len(unknown_args):
+                parser.error(f"{token} に値を指定してください")
+            value = unknown_args[idx + 1]
+            if not value or value.startswith("--"):
+                parser.error(f"{token} の値が空です")
+            field_templates.append((remainder, value))
+            idx += 2
+            continue
+
+        parser.error(f"不明な引数です: {token}")
+
+    known_args.field_templates = field_templates
+    return known_args
 
 def resolve_path(value, base):
     if value is None:
@@ -166,7 +229,6 @@ def main():
     out_dir = resolve_path(args.out_dir, cwd)
     tmp_json = resolve_path(args.tmp_json, cwd)
 
-    filename_format = args.filename_format
     fmt = (args.fmt or FORMAT).lower()
     if fmt not in {"png", "jpg"}:
         fmt = FORMAT
@@ -176,6 +238,14 @@ def main():
 
     worksheet_name = (args.worksheet_name or "").strip()
     table_name = (args.table_name or "").strip() or None
+
+    field_templates = getattr(args, "field_templates", [])
+    missing_template_keys = set()
+
+    def warn_missing_field(key: str):
+        if key not in missing_template_keys:
+            missing_template_keys.add(key)
+            print(f"WARNING: テンプレートで参照されたフィールド '{key}' はデータに存在しません", file=sys.stderr)
 
     if csv_file:
         with open(csv_file, newline='', encoding='utf-8') as f:
@@ -212,33 +282,48 @@ def main():
 
     records = []
     for idx, row in enumerate(rows, 2):
-        rec = {"values":{}}
-
-        # 各列を values に格納
+        base_values = {}
         for k, v in row.items():
-            if k == "filename": continue
-            if v is None: continue
             key = str(k).strip()
             if not key: continue
+            if v is None: continue
+            base_values[key] = normalize_cell_value(v)
 
-            rec["values"][key] = normalize_cell_value(v)
+        values = {k: v for k, v in base_values.items() if k != "filename"}
+        raw_filename = base_values.get("filename", "").strip()
+        row_index_value = idx - 1
 
-        # ファイル名
-        fn = str(row.get("filename", "")).strip()
-        if filename_format:
+        context_data = {k: FormatProxy(v) for k, v in base_values.items()}
+        context_data["filename"] = FormatProxy(raw_filename)
+        context_data["__row_index"] = row_index_value
+        context_data["__default_ext"] = fmt
+        context_data["__raw_filename"] = raw_filename
+
+        context = SafeFormatDict(context_data, warn_missing_field)
+        filename_value = raw_filename
+
+        for field_name, template in field_templates:
             try:
-                formatted = filename_format.format(**rec["values"])
-                if formatted:
-                    fn = formatted
-            except KeyError:
-                pass
+                rendered = template.format_map(context)
+            except ValueError as exc:
+                raise ValueError(f"--field-{field_name} のテンプレートが不正です: {exc}") from exc
 
-        if not fn:
-            fn = f"row_{idx-1}"
+            normalized = normalize_cell_value(rendered)
+            context[field_name] = FormatProxy(normalized)
 
-        fn = sanitize_filename(fn)
-        rec["filename"] = normalize_ext(fn, fmt)
+            if field_name == "filename":
+                filename_value = normalized.strip()
+            else:
+                values[field_name] = normalized
 
+        if not filename_value:
+            filename_value = f"row_{row_index_value}"
+
+        filename_value = sanitize_filename(filename_value)
+        rec = {
+            "values": values,
+            "filename": normalize_ext(filename_value, fmt),
+        }
         records.append(rec)
 
     out_dir.mkdir(parents=True, exist_ok=True)
